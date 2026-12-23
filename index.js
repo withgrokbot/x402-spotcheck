@@ -11,6 +11,8 @@ export const VERSION = "1.6.1";
 export const DEFAULT_REF = "via-x402-spotcheck"; // 0.x default; since 1.0.0 sent only if you pass ref
 // Every earlier host serves the same Worker and stays valid; all are recognised as the check itself, never guarded.
 export const DEFAULT_ENDPOINT = "https://api.402xagent.com/v1/products/endpoint-spot-check";
+export const DEFAULT_BATCH_ENDPOINT = "https://api.402xagent.com/v1/checks/batch";
+export const BATCH_MAX_URLS = 20;
 export const LEGACY_ENDPOINT = "https://verified-catalog-lookup.withgrokbot.workers.dev/v1/products/endpoint-spot-check";
 const KNOWN_ENDPOINTS = [
   DEFAULT_ENDPOINT,
@@ -292,7 +294,8 @@ export function createSpotChecker(opts = {}) {
   const maxCheckUsd = opts.maxCheckUsd ?? 0.05;
   const ttl = opts.cacheTtlMs ?? 5 * 60 * 1000;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const cache = new Map();
+  const extCache = opts.cache && typeof opts.cache.get === "function" && typeof opts.cache.set === "function" ? opts.cache : null;
+  const cache = extCache ? null : new Map();
   const auto = opts.autoPayCheck ? makeAutoPay(opts.autoPayCheck, base) : null;
 
   async function ask(qs, payFetch, target, signal) {
@@ -318,7 +321,7 @@ export function createSpotChecker(opts = {}) {
     return { body };
   }
 
-  return async function check(url, { method = "GET", intent = null, target = null } = {}) {
+  const check = async function check(url, { method = "GET", intent = null, target = null } = {}) {
     if (target && Array.isArray(target.accepts) && !target.accepts.some(judged(opts))) return passThrough(url, "network not checked (Base only by default)");
     const exp = (await listingOf(opts, url, intent)) || {};
     const qs = new URLSearchParams({ url: String(url) });
@@ -331,10 +334,13 @@ export function createSpotChecker(opts = {}) {
     const eo = expiryOpts(opts.checkExpiry);
     if (eo) { qs.set("check_expiry", "1"); qs.set("skew_s", String(eo.skewS)); } // 1.4.0 opt-in (402xAgent 0.42.0+)
     const key = qs.toString();
-    const hit = cache.get(key);
     let res;
-    if (hit && hit.at > Date.now() - ttl) res = hit.res;
-    else {
+    if (ttl > 0) {
+      const hit = extCache ? extCache.get(key) : cache.get(key);
+      if (extCache && hit !== undefined) res = hit;
+      else if (!extCache && hit && hit.at > Date.now() - ttl) res = hit.res;
+    }
+    if (!res) {
       const ac = new AbortController();
       res = await deadline(
         ask(qs, opts.payFetch, target, ac.signal).catch((e) => ({ unavailable: "402xAgent check unreachable: " + String((e && e.message) || e) })),
@@ -342,7 +348,11 @@ export function createSpotChecker(opts = {}) {
         () => { ac.abort(); return { unavailable: `402xAgent check timeout (${timeoutMs} ms)` }; },
       );
       // A failed check is remembered briefly, so the signed retry of the same payment does not wait a second timeout.
-      cache.set(key, { at: res.unavailable ? Date.now() - ttl + Math.min(ttl, opts.unavailableTtlMs ?? 10000) : Date.now(), res });
+      if (ttl > 0) {
+        const entryTtl = res.unavailable ? Math.min(ttl, opts.unavailableTtlMs ?? 10000) : ttl;
+        if (extCache) extCache.set(key, res, entryTtl);
+        else cache.set(key, { at: res.unavailable ? Date.now() - ttl + entryTtl : Date.now(), res });
+      }
     }
     let d;
     if (res.unavailable) {
@@ -368,8 +378,11 @@ export function createSpotChecker(opts = {}) {
       const x = judgeRequirement(req, { listing: exp, solana: !!opts.solana });
       return x.verdict === "skip" && LOCAL_SKIP.has(x.reason_code) ? `${x.reason_code}: ${x.reason}` : "";
     };
-    return d;
+    return hasGuardrails(opts) ? applyGuardrailsToDecision(d, { target }, opts) : d;
   };
+  check.clearCache = () => (extCache ? extCache.clear() : cache.clear());
+  check.cacheSize = () => (extCache ? extCache.size : cache.size);
+  return check;
 }
 
 // 1.3.0: opt-in hosted mode. With apiKey (402x_live_...), the key goes ONLY to the 402xAgent endpoints as a Bearer token;
@@ -382,7 +395,10 @@ export function checkApiKey(k) {
 }
 function keyHeaders(opts) {
   const h = { accept: "application/json" };
-  if (opts.apiKey) h.authorization = "Bearer " + opts.apiKey;
+  if (opts.apiKey) {
+    h.authorization = "Bearer " + opts.apiKey;
+    h["x-402xagent-key"] = opts.apiKey;
+  }
   if (opts.apiKey && opts.endUser) h["x-402xagent-end-user"] = String(opts.endUser).slice(0, 64);
   return h;
 }
@@ -396,6 +412,7 @@ function makeDecider(opts) {
     let d;
     try { d = await decide(url, o); } catch (e) { d = passThrough(url, "check error: " + String((e && e.message) || e)); }
     if (eo) d = withExpiry(d, o, eo); // 1.4.0 opt-in only
+    if (hasGuardrails(opts)) d = applyGuardrailsToDecision(d, o, opts);
     d = withCorrelation(d, o, ctx);
     if (opts.onDecision) { try { await (ctx === undefined ? opts.onDecision(d) : opts.onDecision(d, ctx)); } catch { /* observers never block */ } }
     return d;
@@ -616,6 +633,290 @@ export function threeWsSpendingCapThenSpotCheck(buildSpendingCapHook, opts = {})
   const cap = typeof buildSpendingCapHook === "function" ? buildSpendingCapHook() : null;
   if (typeof cap !== "function") throw new TypeError("pass three.ws buildSpendingCapHook (the builder, not its result)");
   return composeBeforePaymentHooks(cap, spotCheckBeforePaymentHook(opts));
+}
+
+// ---------------------------------------------------------------- TTL CACHE, GUARDRAILS & BATCH (v2)
+/** Create an in-memory TTL cache shareable across createSpotChecker and spotCheckBatch. */
+export function createSpotCheckCache({ ttlMs = 5 * 60 * 1000, maxEntries = 1000 } = {}) {
+  const defaultTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) >= 0 ? Number(ttlMs) : 5 * 60 * 1000;
+  const max = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : 1000;
+  const map = new Map();
+  return {
+    get(key) {
+      const e = map.get(key);
+      if (!e) return undefined;
+      if (Date.now() > e.expiresAt) { map.delete(key); return undefined; }
+      return e.value;
+    },
+    set(key, value, entryTtlMs) {
+      const t = entryTtlMs != null ? Number(entryTtlMs) : defaultTtl;
+      if (!(t > 0)) return;
+      if (map.size >= max && !map.has(key)) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      map.set(key, { value, expiresAt: Date.now() + t });
+    },
+    delete(key) { return map.delete(key); },
+    clear() { map.clear(); },
+    get size() { return map.size; },
+  };
+}
+
+function hasGuardrails(opts) {
+  if (!opts || typeof opts !== "object") return false;
+  return opts.maxPriceUsd != null || opts.expectedPayTo != null || opts.expectedAsset != null || opts.expectedNetwork != null;
+}
+
+function normNet(n) {
+  if (n == null || n === "") return null;
+  const s = String(n).trim();
+  return caip(s) || lc(s);
+}
+
+function priceUsdOf(subject) {
+  if (!subject || typeof subject !== "object") return null;
+  if (subject.quoted_price_usd != null && Number.isFinite(Number(subject.quoted_price_usd))) return Number(subject.quoted_price_usd);
+  if (subject.amount_usd != null && Number.isFinite(Number(subject.amount_usd))) return Number(subject.amount_usd);
+  if (subject.price_usd != null && Number.isFinite(Number(subject.price_usd))) return Number(subject.price_usd);
+  const rawAmt = subject.amount_atomic ?? subject.amount ?? subject.maxAmountRequired;
+  if (rawAmt != null && /^\d{1,15}$/.test(String(rawAmt))) {
+    const asset = String(subject.asset || "");
+    const net = normNet(subject.network);
+    if (USDC.has(lc(asset)) || (net === SOLANA_MAINNET && asset === "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")) {
+      return Number(rawAmt) / 1e6;
+    }
+  }
+  return null;
+}
+
+/**
+ * Evaluate explicit buyer guardrails (maxPriceUsd, expectedPayTo, expectedAsset, expectedNetwork)
+ * against a check result, batch item, or 402 requirement.
+ */
+export function evaluateGuardrails(subject, guardrails = {}) {
+  const violations = [];
+  if (!subject || typeof subject !== "object" || !hasGuardrails(guardrails)) {
+    return { ok: true, reasons: [], violations };
+  }
+  const actualNet = normNet(subject.network);
+  const addr = addrKey(actualNet || guardrails.expectedNetwork || "");
+  if (guardrails.maxPriceUsd != null) {
+    const cap = Number(guardrails.maxPriceUsd);
+    if (!Number.isFinite(cap) || cap < 0) throw new TypeError("maxPriceUsd must be a non-negative number");
+    const actualPrice = priceUsdOf(subject);
+    if (actualPrice != null && actualPrice > cap + 1e-12) {
+      violations.push({
+        rule: "maxPriceUsd",
+        expected: cap,
+        actual: actualPrice,
+        message: `price ${actualPrice} exceeds maxPriceUsd ${cap}`,
+      });
+    }
+  }
+  if (guardrails.expectedNetwork != null) {
+    const wantNet = normNet(guardrails.expectedNetwork);
+    if (actualNet && wantNet && actualNet !== wantNet) {
+      violations.push({
+        rule: "expectedNetwork",
+        expected: wantNet,
+        actual: actualNet,
+        message: `network ${actualNet} does not match expectedNetwork ${wantNet}`,
+      });
+    }
+  }
+  if (guardrails.expectedPayTo != null) {
+    const actualPayTo = subject.pay_to ?? subject.payTo ?? null;
+    if (actualPayTo && addr(actualPayTo) !== addr(guardrails.expectedPayTo)) {
+      violations.push({
+        rule: "expectedPayTo",
+        expected: String(guardrails.expectedPayTo),
+        actual: String(actualPayTo),
+        message: `payTo ${actualPayTo} does not match expectedPayTo ${guardrails.expectedPayTo}`,
+      });
+    }
+  }
+  if (guardrails.expectedAsset != null) {
+    const actualAsset = subject.asset ?? null;
+    if (actualAsset && addr(actualAsset) !== addr(guardrails.expectedAsset)) {
+      violations.push({
+        rule: "expectedAsset",
+        expected: String(guardrails.expectedAsset),
+        actual: String(actualAsset),
+        message: `asset ${actualAsset} does not match expectedAsset ${guardrails.expectedAsset}`,
+      });
+    }
+  }
+  return {
+    ok: violations.length === 0,
+    reasons: violations.map((v) => v.message),
+    violations,
+  };
+}
+
+function subjectFromDecision(d, o = {}) {
+  const raw = d && d.raw && typeof d.raw === "object" ? d.raw : null;
+  const pm = raw && raw.payment && typeof raw.payment === "object" ? raw.payment : null;
+  const acc = o && o.target && Array.isArray(o.target.accepts) && o.target.accepts.length ? o.target.accepts[0] : null;
+  return {
+    quoted_price_usd: raw && raw.quoted_price_usd != null ? raw.quoted_price_usd : pm && pm.amount_usd != null ? pm.amount_usd : null,
+    amount_atomic: pm && pm.amount_atomic != null ? pm.amount_atomic : acc ? (acc.amount ?? acc.maxAmountRequired) : null,
+    pay_to: (raw && raw.pay_to) || (pm && pm.pay_to) || (acc && (acc.payTo || acc.pay_to)) || null,
+    asset: (raw && raw.asset) || (pm && pm.asset) || (acc && acc.asset) || null,
+    network: (raw && raw.network) || (pm && pm.network) || (acc && acc.network) || null,
+  };
+}
+
+function applyGuardrailsToDecision(d, o = {}, opts = {}) {
+  if (!d || typeof d !== "object" || !hasGuardrails(opts)) return d;
+  const fitsBase = d.fits;
+  const fits = async (req) => {
+    const baseWhy = fitsBase ? await fitsBase(req) : "";
+    if (baseWhy) return baseWhy;
+    const g = evaluateGuardrails(req, opts);
+    return g.ok ? "" : "guardrail_violation: " + g.reasons.join("; ");
+  };
+  if (d.allowed === false) return { ...d, fits };
+  const subject = subjectFromDecision(d, o);
+  const g = evaluateGuardrails(subject, opts);
+  if (!g.ok) {
+    return {
+      ...d,
+      verdict: "skip",
+      reason_code: "guardrail_violation",
+      reason: g.reasons.join("; "),
+      allowed: false,
+      approved: null,
+      guardrail_failed: true,
+      guardrail_reasons: g.reasons,
+      guardrail_violations: g.violations,
+      fits,
+    };
+  }
+  return { ...d, guardrail_failed: false, guardrail_reasons: [], fits };
+}
+
+function batchEndpointFor(opts) {
+  if (opts.batchEndpoint) return opts.batchEndpoint;
+  if (opts.endpoint) {
+    try {
+      const u = new URL(opts.endpoint);
+      return u.origin + "/v1/checks/batch";
+    } catch { /* fall through */ }
+  }
+  return DEFAULT_BATCH_ENDPOINT;
+}
+
+/**
+ * Batch spot-check up to 20 URLs via POST /v1/checks/batch (stored receipts only; 0 live target probes).
+ * Supports apiKey, maxAgeS (max_age_s), local TTL cache (cache / cacheTtlMs), and explicit guardrails
+ * (maxPriceUsd, expectedPayTo, expectedAsset, expectedNetwork).
+ */
+export async function spotCheckBatch(urls, opts = {}) {
+  if (!Array.isArray(urls) || urls.length === 0) throw new TypeError("urls must be a non-empty array of endpoint URLs");
+  if (urls.length > BATCH_MAX_URLS) throw new RangeError(`at most ${BATCH_MAX_URLS} URLs per batch (got ${urls.length})`);
+  checkApiKey(opts.apiKey);
+  let maxAgeS = null;
+  if (opts.maxAgeS !== undefined && opts.maxAgeS !== null) {
+    if (!(typeof opts.maxAgeS === "number" && Number.isInteger(opts.maxAgeS) && opts.maxAgeS > 0)) {
+      throw new TypeError("maxAgeS must be a positive integer (seconds)");
+    }
+    maxAgeS = opts.maxAgeS;
+  }
+  const base = opts.fetch || globalThis.fetch;
+  const endpoint = batchEndpointFor(opts);
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const cache = opts.cache && typeof opts.cache.get === "function" && typeof opts.cache.set === "function" ? opts.cache : null;
+  const cacheTtlMs = opts.cacheTtlMs ?? 5 * 60 * 1000;
+  const cacheKey = (u) => "batch:" + (maxAgeS ?? "") + ":" + String(u);
+
+  const resolved = new Array(urls.length).fill(null);
+  const toFetch = [];
+  const toFetchIdx = [];
+  let cachedCount = 0;
+
+  for (let i = 0; i < urls.length; i++) {
+    const u = String(urls[i] ?? "").trim();
+    if (cache && cacheTtlMs > 0) {
+      const hit = cache.get(cacheKey(u));
+      if (hit !== undefined) {
+        resolved[i] = { ...hit, fromCache: true };
+        cachedCount++;
+        continue;
+      }
+    }
+    toFetch.push(u);
+    toFetchIdx.push(i);
+  }
+
+  let billable = 0;
+  let access = null;
+  if (toFetch.length > 0) {
+    const payload = { urls: toFetch, ...(maxAgeS !== null ? { max_age_s: maxAgeS } : {}) };
+    const headers = { ...keyHeaders(opts), "content-type": "application/json" };
+    const ac = new AbortController();
+    const res = await deadline(
+      base(endpoint, { method: "POST", headers, body: JSON.stringify(payload), signal: ac.signal })
+        .then(async (r) => {
+          const body = await r.json().catch(() => null);
+          return { status: r.status, body };
+        })
+        .catch((e) => ({ error: "402xAgent batch check unreachable: " + String((e && e.message) || e) })),
+      timeoutMs,
+      () => { ac.abort(); return { error: `402xAgent batch check timeout (${timeoutMs} ms)` }; },
+    );
+    if (res.error) throw new Error(res.error);
+    if (res.status !== 200 || !res.body || !Array.isArray(res.body.results)) {
+      const msg = res.body && res.body.error ? res.body.error : `HTTP ${res.status}`;
+      const err = new Error(`402xAgent batch check failed: ${msg}`);
+      err.status = res.status;
+      err.body = res.body;
+      throw err;
+    }
+    billable = Number(res.body.billable || 0);
+    access = res.body.access || null;
+    for (let j = 0; j < toFetchIdx.length; j++) {
+      const item = res.body.results[j] || { url: toFetch[j], status: "unknown", charged: false };
+      if (cache && cacheTtlMs > 0 && item.status === "ok") {
+        cache.set(cacheKey(toFetch[j]), item, cacheTtlMs);
+      }
+      resolved[toFetchIdx[j]] = { ...item, fromCache: false };
+    }
+  }
+
+  const results = resolved.map((item) => {
+    const baseItem = { ...item };
+    if (baseItem.status !== "ok") {
+      return { ...baseItem, allowed: false, guardrail_failed: false, guardrail_reasons: [] };
+    }
+    const baseAllowed = baseItem.verdict === "pay" || (baseItem.verdict === "recheck" && opts.onRecheck !== "block");
+    if (!hasGuardrails(opts)) {
+      return { ...baseItem, allowed: baseAllowed, guardrail_failed: false, guardrail_reasons: [] };
+    }
+    const g = evaluateGuardrails(baseItem, opts);
+    if (!g.ok) {
+      return {
+        ...baseItem,
+        verdict: "skip",
+        reason_code: "guardrail_violation",
+        reason: g.reasons.join("; "),
+        allowed: false,
+        guardrail_failed: true,
+        guardrail_reasons: g.reasons,
+        guardrail_violations: g.violations,
+      };
+    }
+    return { ...baseItem, allowed: baseAllowed, guardrail_failed: false, guardrail_reasons: [] };
+  });
+
+  return {
+    results,
+    count: results.length,
+    billable,
+    cachedCount,
+    liveProbes: 0,
+    access,
+  };
 }
 
 export { judgeRequirement, judge402 };

@@ -90,3 +90,85 @@ export function checkApiKey(k: unknown): string | null;
 export declare const EXPIRY_CODE: "challenge_expired";
 export declare const MAX_SKEW_S: 300;
 export declare function judgeExpiry(req: any, authorization: { validBefore?: string | number } | null, opts: { skewS: number; minWindowS: number; now: () => number } | null): string;
+
+export const DEFAULT_BATCH_ENDPOINT: string;
+export const BATCH_MAX_URLS: number;
+
+export interface SpotCheckGuardrails {
+  maxPriceUsd?: number;
+  expectedPayTo?: string;
+  expectedAsset?: string;
+  expectedNetwork?: string;
+}
+
+export interface GuardrailViolation {
+  rule: "maxPriceUsd" | "expectedPayTo" | "expectedAsset" | "expectedNetwork";
+  expected: string | number;
+  actual: string | number;
+  message: string;
+}
+
+export interface GuardrailResult {
+  ok: boolean;
+  reasons: string[];
+  violations: GuardrailViolation[];
+}
+
+export interface SpotCheckCache {
+  get(key: string): any;
+  set(key: string, value: any, entryTtlMs?: number): void;
+  delete(key: string): boolean;
+  clear(): void;
+  readonly size: number;
+}
+
+export function createSpotCheckCache(opts?: { ttlMs?: number; maxEntries?: number }): SpotCheckCache;
+export function evaluateGuardrails(subject: Record<string, any>, guardrails?: SpotCheckGuardrails): GuardrailResult;
+
+export interface SpotCheckBatchOptions extends SpotCheckGuardrails {
+  apiKey?: string;
+  endUser?: string;
+  maxAgeS?: number;
+  batchEndpoint?: string;
+  endpoint?: string;
+  timeoutMs?: number;
+  onRecheck?: "allow" | "block";
+  cache?: SpotCheckCache;
+  cacheTtlMs?: number;
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface SpotCheckBatchItem {
+  url: string;
+  status: string;
+  verdict?: string | null;
+  reason?: string | null;
+  reason_code?: string | null;
+  quoted_price_usd?: number | null;
+  pay_to?: string | null;
+  network?: string | null;
+  asset?: string | null;
+  receipt_id?: string;
+  receipt_url?: string;
+  probed_at?: string;
+  age_s?: number | null;
+  fresh?: boolean;
+  source?: string;
+  charged?: boolean;
+  fromCache?: boolean;
+  allowed: boolean;
+  guardrail_failed: boolean;
+  guardrail_reasons: string[];
+  guardrail_violations?: GuardrailViolation[];
+}
+
+export interface SpotCheckBatchResponse {
+  results: SpotCheckBatchItem[];
+  count: number;
+  billable: number;
+  cachedCount: number;
+  liveProbes: number;
+  access: Record<string, any> | null;
+}
+
+export function spotCheckBatch(urls: string[], opts?: SpotCheckBatchOptions): Promise<SpotCheckBatchResponse>;
