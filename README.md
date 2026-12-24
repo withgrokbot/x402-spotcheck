@@ -11,7 +11,7 @@ A guard for x402 clients and routers. Right before your client signs, it judges 
 
 ```bash
 npm i x402-spotcheck
-# or from GitHub: npm i github:withgrokbot/x402-spotcheck#v1.6.0
+# or from GitHub: npm i github:withgrokbot/x402-spotcheck#v1.7.1
 ```
 
 ## One line
@@ -38,13 +38,36 @@ client.onBeforePaymentCreation(threeWsSpendingCapThenSpotCheck(buildSpendingCapH
 
 `expected(url, intent)` returns your listing `{ price, payTo, network }` or nothing. Without a listing, it checks the terms themselves: a readable amount, a valid pay-to address and canonical USDC.
 
+## What's new in 1.7
+
+1.7.x adds support for 402xAgent's self-serve prepaid API keys, cached batch checks, a shareable TTL cache and buyer guardrails. All of it is opt-in; without these options the verdict behavior is unchanged.
+
+- **API key headers.** `apiKey` (also used by hosted mode since 1.3.0) is sent to 402xAgent as `Authorization: Bearer <key>` and `x-402xagent-key: <key>`, on single checks (`createSpotChecker`, `checkBeforePay`, `spotCheckFetch`) and on batch checks. Without `apiKey` no key header is sent.
+- **Cached batch checks.** `spotCheckBatch(urls, { apiKey, maxAgeS, cache, cacheTtlMs })` checks 1–20 URLs in one `POST /v1/checks/batch` call. Each result has `status` (`ok`, `stale`, `no_cached_result` or `invalid`) and `allowed`.
+- **Shareable TTL cache.** `createSpotCheckCache({ ttlMs, maxEntries })` is an in-memory cache you can pass as `cache` to `createSpotChecker` and `spotCheckBatch`. A checker exposes `clearCache()` and `cacheSize()`.
+- **Buyer guardrails.** `maxPriceUsd`, `expectedPayTo`, `expectedAsset` and `expectedNetwork` on single and batch checks turn a mismatch into `verdict: "skip"`, `allowed: false`, `reason_code: "guardrail_violation"`. `evaluateGuardrails(subject, guardrails)` runs the same rules on your own data.
+
+```js
+import { checkBeforePay } from "x402-spotcheck";
+const d = await checkBeforePay(url, {
+  mode: "service",
+  apiKey: process.env.X402XAGENT_KEY, // self-serve prepaid key (optional)
+  maxPriceUsd: 0.05,
+  expectedPayTo: listed.payTo,
+  expectedNetwork: "eip155:8453",
+});
+if (!d.allowed) throw new Error(`not paying: ${d.reason}`);
+```
+
+See [Cost](#cost) for self-serve pricing.
+
 ## Semver promise
 
 The verdict behavior (what pays, what skips and why) changes only on a major version. Minor and patch releases may add options (off by default), fix crashes or improve docs. They never turn a `pay` into a `skip`. Pin exactly:
 
 ```bash
-npm i x402-spotcheck@1.6.0 --save-exact              # package.json: "x402-spotcheck": "1.6.0"
-npm i github:withgrokbot/x402-spotcheck#v1.6.0       # alternative: the GitHub tag
+npm i x402-spotcheck@1.7.1 --save-exact              # package.json: "x402-spotcheck": "1.7.1"
+npm i github:withgrokbot/x402-spotcheck#v1.7.1       # alternative: the GitHub tag
 npm i github:withgrokbot/spotcheck-rules#v1.0.0      # the rules alone
 ```
 
@@ -155,7 +178,26 @@ If you don't pass `payFetch` and the free check is used up, the guard counts 402
 
 **First router: 1,000 free checks.** We give the first router or agent framework that integrates a client id with 1,000 full checks (paid-tier detail, no payment). Open an issue on this repo to ask for one.
 
-Routers: ask for a router client id and checks are billed in packs: one x402 payment per 10-check pack, and the other 9 are prepaid on that id, so the facilitator's per-settlement charge is paid once per pack. From 402xAgent 0.38.0 a pack is $0.02 per check ($0.20 per 10).
+**Prepaid checks with a self-serve API key: $0.01 per check.** Routers and agents can skip the per-call x402 payment and pay half the per-call price:
+
+1. Get a free API key: `POST https://api.402xagent.com/v1/keys` with `{"email": "you@example.com"}`. Confirm the one-time link from the email (`GET|POST /v1/keys/verify`). The key is shown once.
+2. Top up prepaid credits: `GET|POST /v1/credits/topup` with the key. One $1.00 USDC payment via x402 adds 100 checks ($0.01/check). `GET /v1/credits` shows the balance (free).
+3. Pass the key as `apiKey`. 1.7.0+ sends it to 402xAgent as `Authorization: Bearer` and `x-402xagent-key`, never to the seller. Checks then spend credits, with no payment round trip per check.
+
+```js
+const check = createSpotChecker({ mode: "service", apiKey: process.env.X402XAGENT_KEY });
+```
+
+**Cached batch checks.** `POST /v1/checks/batch` answers 1–20 URLs at once from stored receipts, with no live probes. `spotCheckBatch(urls, { apiKey, maxAgeS })` (1.7.0+) calls it. With `maxAgeS` (`max_age_s`, a positive number of seconds), a stored result older than that comes back `stale` and is not charged; a URL with no stored result comes back `no_cached_result` and is not charged. Only `ok` results are billed: 1 prepaid credit each with a key, or 1 free daily check without one.
+
+```js
+import { spotCheckBatch, createSpotCheckCache } from "x402-spotcheck";
+const cache = createSpotCheckCache({ ttlMs: 300_000 }); // in memory; share it across checkers and batches
+const batch = await spotCheckBatch(urls, { apiKey: process.env.X402XAGENT_KEY, maxAgeS: 86400, cache });
+for (const r of batch.results) if (!r.allowed) console.log("not paying:", r.url, r.status, r.reason);
+```
+
+See [What's new in 1.7](#whats-new-in-17) and https://402xagent.com/docs#self-serve.
 
 ## Verify a Bazaar result before paying (paid check)
 
