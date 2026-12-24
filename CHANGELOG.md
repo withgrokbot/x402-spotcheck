@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.1 (unreleased)
+
+- Docs only: README install pins updated to 1.7.1, a "What's new in 1.7" section (API key headers, `spotCheckBatch`, `createSpotCheckCache`, buyer guardrails), and the Cost section now describes self-serve API keys (`POST /v1/keys`), prepaid credits (`GET|POST /v1/credits/topup`, $1.00 USDC = 100 checks, $0.01/check; `GET /v1/credits`) and cached batch checks (`POST /v1/checks/batch`) instead of the old router 10-check packs. No code changes.
+
 ## 1.7.0 (2026-12-23)
 
 - Self-serve 402xAgent API key headers (`Authorization: Bearer` and `x-402xagent-key`) on single and batch checks.
